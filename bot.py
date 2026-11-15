@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
+from datetime import timedelta, timezone
 from pathlib import Path
 
 import discord
@@ -580,6 +581,21 @@ class AuditClient(discord.Client):
             callback=publish_command),
             guild=discord.Object(config.guild))
 
+        @app_commands.default_permissions(manage_guild=True)
+        async def publish_resignation_command(interaction: discord.Interaction):
+            if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.manage_guild:
+                return await reply(interaction, "Нужно право «Управление сервером».")
+            if not isinstance(interaction.channel, discord.TextChannel):
+                return await reply(interaction, "Используйте команду в текстовом канале.")
+            card = embed("📄 РАПОРТ НА УВОЛЬНЕНИЕ")
+            message = await interaction.channel.send(embed=card, view=ResignationPanel(self))
+            await reply(interaction, f"✅ Панель опубликована. [Открыть]({message.jump_url})")
+
+        self.tree.add_command(app_commands.Command(
+            name="setup_resignation", description="Опубликовать отдельную панель рапорта на увольнение",
+            callback=publish_resignation_command),
+            guild=discord.Object(config.guild))
+
     async def setup_hook(self):
         with sqlite3.connect(self.config.database) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS journal (
@@ -590,7 +606,14 @@ class AuditClient(discord.Client):
             db.execute("""CREATE TABLE IF NOT EXISTS blacklist_expiry (
                 member INTEGER PRIMARY KEY, expires INTEGER NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_resignations (
+                message_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, member_id INTEGER NOT NULL
+            )""")
+            pending = db.execute("SELECT message_id, member_id FROM pending_resignations").fetchall()
         self.add_view(MainPanel(self))
+        self.add_view(ResignationPanel(self))
+        for message_id, member_id in pending:
+            self.add_view(ResignationReviewView(self, member_id), message_id=message_id)
         await self.tree.sync(guild=discord.Object(self.config.guild))
 
     async def on_ready(self):
@@ -902,6 +925,158 @@ class AuditClient(discord.Client):
             if not expiry_saved:
                 result += "\n⚠️ Срок ЧС не сохранён. Проверьте базу и снимите ЧС вручную при необходимости."
             await reply(interaction, result)
+
+
+
+class ResignationPanel(discord.ui.View):
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(label="Подать рапорт", emoji="📄", style=discord.ButtonStyle.danger,
+                       custom_id="pgo:resignation:open")
+    async def open_form(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not isinstance(interaction.user, discord.Member):
+            return await reply(interaction, "Подать рапорт можно только на сервере.")
+        base_role = self.bot.config.extra_roles.get("Сотрудник семьи")
+        if base_role is None or base_role not in {r.id for r in interaction.user.roles}:
+            return await reply(interaction, "Подать рапорт могут только участники с ролью «Сотрудник семьи».")
+        await interaction.response.send_modal(ResignationReasonForm(self.bot))
+
+
+class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увольнение"):
+    reason = discord.ui.TextInput(label="Причина увольнения", style=discord.TextStyle.paragraph,
+                                  min_length=3, max_length=700, required=True)
+
+    def __init__(self, bot):
+        super().__init__(timeout=300)
+        self.bot = bot
+
+    async def on_submit(self, interaction: discord.Interaction):
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            return await reply(interaction, "Форма доступна только на сервере.")
+        conf = self.bot.config
+        base_role = conf.extra_roles.get("Сотрудник семьи")
+        if base_role is None or base_role not in {r.id for r in member.roles}:
+            return await reply(interaction, "Подать рапорт могут только участники с ролью «Сотрудник семьи».")
+        rank = next((name for name, rid in conf.ranks.items() if rid in {r.id for r in member.roles}), "Не определено")
+        rank_id = conf.ranks.get(rank)
+        rank_text = f"<@&{rank_id}>" if rank_id else discord.utils.escape_markdown(rank)
+        now = discord.utils.utcnow().astimezone(timezone(timedelta(hours=3)))
+        date_text = now.strftime("%d.%m.%Y")
+        reason = self.reason.value.strip()
+        if not reason:
+            return await reply(interaction, "Укажите причину увольнения.")
+        card = discord.Embed(
+            title="📄 РАПОРТ НА УВОЛЬНЕНИЕ",
+            description=(
+                f"**Начальнику семьи «Каратели»**\\n"
+                f"**<@{conf.chief}>**\\n"
+                f"от {rank_text} <@{member.id}>\\n\\n"
+                f"# РАПОРТ\\n\\n"
+                "Прошу Вас освободить меня от занимаемой должности и исключить из состава семьи "
+                "«Каратели» по собственному желанию.\\n\\n"
+                f"**Причина подачи рапорта:** {discord.utils.escape_markdown(reason)}\\n\\n"
+                "Обязуюсь передать все дела и имущество, находящиеся в моём распоряжении, "
+                "а также выполнить необходимые процедуры при увольнении.\\n\\n"
+                f"**Дата:** {date_text}\\n\\n**Подпись:** <@{member.id}>"
+            ), color=COLOR, timestamp=discord.utils.utcnow())
+        card.set_footer(text=f"{BRAND} • Ожидает рассмотрения")
+        review = ResignationReviewView(self.bot, member.id)
+        channel = self.bot.channel(interaction.guild, conf.journal)
+        await channel.send(
+            content=f"<@&{conf.senior}>",
+            embed=card, view=review,
+            allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
+        await reply(interaction, "✅ Рапорт отправлен на рассмотрение старшему составу.")
+
+
+class ResignationReviewView(discord.ui.View):
+    def __init__(self, bot, member_id):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.member_id = member_id
+        self.add_item(discord.ui.Button(label="Одобрить", emoji="✅", style=discord.ButtonStyle.success,
+                                        custom_id=f"pgo:resignation:approve:{member_id}"))
+        self.add_item(discord.ui.Button(label="Отклонить", emoji="❌", style=discord.ButtonStyle.danger,
+                                        custom_id=f"pgo:resignation:reject:{member_id}"))
+        self.children[0].callback = self.approve
+        self.children[1].callback = self.reject
+
+    async def _authorized(self, interaction):
+        return self.bot.can_review(interaction)
+
+    async def approve(self, interaction: discord.Interaction):
+        if not await self._authorized(interaction):
+            return await reply(interaction, "Одобрять рапорты может только старший состав или Начальник семьи.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild, conf = interaction.guild, self.bot.config
+        try:
+            member = await guild.fetch_member(self.member_id)
+            dismissed = guild.get_role(conf.statuses["Уволен"])
+            if dismissed is None or not dismissed.is_assignable():
+                raise ValueError("Роль «Уволен» не найдена или недоступна боту.")
+            removable = [r for r in member.roles if not r.is_default() and not r.managed and r != dismissed]
+            await member.remove_roles(*removable, reason=f"Увольнение одобрено: {interaction.user}")
+            await member.add_roles(dismissed, reason=f"Увольнение одобрено: {interaction.user}")
+            base = clean_member_name(conf, member.display_name) or member.name
+            new_nick = f"[УВОЛЕН] {base}"[:32]
+            await member.edit(nick=new_nick, reason="Рапорт на увольнение одобрен")
+            msg = interaction.message
+            card = discord.Embed.from_dict(msg.embeds[0].to_dict())
+            card.title = "✅ РАПОРТ НА УВОЛЬНЕНИЕ — ОДОБРЕНО"
+            card.color = 0x27864A
+            card.add_field(name="Рассмотрел", value=f"<@{interaction.user.id}>", inline=False)
+            card.set_footer(text=f"{BRAND} • Одобрено")
+            await msg.edit(embed=card, view=None)
+            with sqlite3.connect(conf.database) as db:
+                db.execute("DELETE FROM pending_resignations WHERE message_id=?", (msg.id,))
+            await reply(interaction, "✅ Рапорт одобрен, роли и ник участника обновлены.")
+            try:
+                await member.send(f"Ваш рапорт на увольнение из семьи «Каратели» одобрен. Вам выдан статус «Уволен».")
+            except discord.HTTPException:
+                pass
+        except (discord.NotFound, discord.HTTPException, ValueError) as exc:
+            await reply(interaction, f"Не удалось завершить увольнение: {exc}")
+
+    async def reject(self, interaction: discord.Interaction):
+        if not await self._authorized(interaction):
+            return await reply(interaction, "Отклонять рапорты может только старший состав или Начальник семьи.")
+        await interaction.response.send_modal(ResignationRejectForm(self.bot, self.member_id, interaction.message.id))
+
+
+class ResignationRejectForm(discord.ui.Modal, title="Отклонение рапорта"):
+    reason = discord.ui.TextInput(label="Причина отказа", style=discord.TextStyle.paragraph,
+                                  min_length=2, max_length=500, required=True)
+
+    def __init__(self, bot, member_id, message_id):
+        super().__init__(timeout=300)
+        self.bot, self.member_id, self.message_id = bot, member_id, message_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not self.bot.can_review(interaction):
+            return await reply(interaction, "У вас нет доступа к рассмотрению рапортов.")
+        card = discord.Embed.from_dict(interaction.message.embeds[0].to_dict()) if interaction.message and interaction.message.embeds else None
+        try:
+            msg = await interaction.channel.fetch_message(self.message_id)
+            card = discord.Embed.from_dict(msg.embeds[0].to_dict())
+            card.title = "❌ РАПОРТ НА УВОЛЬНЕНИЕ — ОТКЛОНЁН"
+            card.color = 0xB83232
+            card.add_field(name="Рассмотрел", value=f"<@{interaction.user.id}>", inline=False)
+            card.add_field(name="Причина отказа", value=discord.utils.escape_markdown(self.reason.value.strip()), inline=False)
+            card.set_footer(text=f"{BRAND} • Отклонено")
+            await msg.edit(embed=card, view=None)
+            with sqlite3.connect(self.bot.config.database) as db:
+                db.execute("DELETE FROM pending_resignations WHERE message_id=?", (msg.id,))
+            try:
+                member = await interaction.guild.fetch_member(self.member_id)
+                await member.send(f"Ваш рапорт на увольнение отклонён. Причина: {self.reason.value.strip()}")
+            except discord.HTTPException:
+                pass
+            await reply(interaction, "❌ Рапорт отклонён.")
+        except (discord.NotFound, discord.HTTPException) as exc:
+            await reply(interaction, f"Не удалось обновить рапорт: {exc}")
 
 
 class StaffView(discord.ui.View):
