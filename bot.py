@@ -88,6 +88,7 @@ class Config:
     guild: int
     panel: int
     journal: int
+    resignation_channel: int
     senior: int
     chief: int
     founder: int
@@ -122,6 +123,7 @@ class Config:
             raise ValueError("В dismissal_statuses нужны роли «Уволен» и «Чёрный список».")
         guild, panel, journal, senior = (snowflake(raw[k]) for k in (
             "guild_id", "panel_channel_id", "audit_channel_id", "senior_role_id"))
+        resignation_channel = snowflake(raw.get("resignation_channel_id", ""))
         chief = snowflake(raw["family_chief_role_id"])
         founder = snowflake(raw["founder_role_id"])
         if founder in (guild, senior):
@@ -137,8 +139,8 @@ class Config:
         ids.extend(department_roles)
         if len(ids) != len(set(ids)) or guild in ids or {senior, chief, founder} & set(ids) or len({guild, senior, chief}) != 3:
             raise ValueError("ID ролей званий, отделов, статусов, Начальника семьи и старшего состава должны различаться.")
-        if panel == journal:
-            raise ValueError("Панель и кадровый журнал должны находиться в разных каналах.")
+        if panel == journal or resignation_channel in (panel, journal):
+            raise ValueError("Канал панели, кадрового журнала и рапортов на увольнение должны быть разными.")
         tags = raw.get("department_tags", {})
         if not isinstance(tags, dict) or any(not isinstance(tag, str) or not 1 <= len(tag.strip()) <= 10
                                              or not tag.replace(" ", "").isalnum() for tag in tags.values()):
@@ -168,7 +170,7 @@ class Config:
             for unit, prefix in senior_prefixes.items()
         ):
             raise ValueError("Проверьте названия отделов и приставки в senior_department_prefixes.")
-        return cls(guild, panel, journal, senior, chief, founder, *groups, tags,
+        return cls(guild, panel, journal, resignation_channel, senior, chief, founder, *groups, tags,
                    os.getenv("KADRO_DB", "karateli_kadro.sqlite3"),
                    snowflake(raw["blacklist_channel_id"]) if raw.get("blacklist_channel_id") else None,
                    appointment_roles, position_role_sets,
@@ -971,24 +973,31 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
         card = discord.Embed(
             title="📄 РАПОРТ НА УВОЛЬНЕНИЕ",
             description=(
-                f"**Начальнику семьи «Каратели»**\\n"
-                f"**<@{conf.chief}>**\\n"
-                f"от {rank_text} <@{member.id}>\\n\\n"
-                f"# РАПОРТ\\n\\n"
+                "**Начальнику семьи «Каратели»**\n"
                 "Прошу Вас освободить меня от занимаемой должности и исключить из состава семьи "
-                "«Каратели» по собственному желанию.\\n\\n"
-                f"**Причина подачи рапорта:** {discord.utils.escape_markdown(reason)}\\n\\n"
-                "Обязуюсь передать все дела и имущество, находящиеся в моём распоряжении, "
-                "а также выполнить необходимые процедуры при увольнении.\\n\\n"
-                f"**Дата:** {date_text}\\n\\n**Подпись:** <@{member.id}>"
+                "«Каратели» по собственному желанию."
             ), color=COLOR, timestamp=discord.utils.utcnow())
+        card.add_field(name="👤 Заявитель", value=f"<@{member.id}>", inline=True)
+        card.add_field(name="🎖️ Текущее звание", value=rank_text, inline=True)
+        card.add_field(name="📝 Причина увольнения", value=discord.utils.escape_markdown(reason), inline=False)
+        card.add_field(
+            name="📋 Обязательства",
+            value="Обязуюсь передать все дела и имущество, находящиеся в моём распоряжении, "
+                  "а также выполнить необходимые процедуры при увольнении.", inline=False)
+        card.add_field(name="📅 Дата", value=date_text, inline=True)
+        card.add_field(name="✍️ Подпись", value=f"<@{member.id}>", inline=True)
+        card.add_field(name="👔 Адресат", value=f"<@{conf.chief}>", inline=False)
         card.set_footer(text=f"{BRAND} • Ожидает рассмотрения")
         review = ResignationReviewView(self.bot, member.id)
-        channel = self.bot.channel(interaction.guild, conf.journal)
+        channel = self.bot.channel(interaction.guild, conf.resignation_channel)
+        ping_ids = [conf.senior, rank_id] if rank_id else [conf.senior]
         await channel.send(
-            content=f"<@&{conf.senior}>",
+            content=f"<@&{conf.senior}> • <@{conf.chief}> • <@{member.id}>" + (f" • <@&{rank_id}>" if rank_id else ""),
             embed=card, view=review,
-            allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
+            allowed_mentions=discord.AllowedMentions(
+                roles=[discord.Object(id=rid) for rid in ping_ids],
+                users=[discord.Object(id=conf.chief), discord.Object(id=member.id)],
+                everyone=False))
         await reply(interaction, "✅ Рапорт отправлен на рассмотрение старшему составу.")
 
 

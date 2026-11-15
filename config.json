@@ -75,5 +75,6 @@
   "position_role_sets": {},
   "senior_department_prefixes": {},
   "revoke_rank": "",
-  "department_head_rank": ""
+  "department_head_rank": "",
+  "resignation_channel_id": "ВСТАВЬ_ID_КАНАЛА_РАПОРТОВ"
 }
