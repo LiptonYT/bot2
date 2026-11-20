@@ -88,7 +88,7 @@ class Config:
     guild: int
     panel: int
     journal: int
-    resignation_channel: int
+    resignation_channel: int | None
     senior: int
     chief: int
     founder: int
@@ -96,6 +96,7 @@ class Config:
     departments: dict
     statuses: dict
     extra_roles: dict
+    position_selectors: dict
     department_tags: dict
     database: str
     blacklist_channel: int | None = None
@@ -111,8 +112,9 @@ class Config:
         groups = []
         for key in ("ranks", "departments", "dismissal_statuses", "extra_roles"):
             source = raw[key]
-            if not isinstance(source, dict) or not 1 <= len(source) <= 25:
-                raise ValueError(f"{key} должен содержать от 1 до 25 ролей.")
+            minimum = 0 if key == "extra_roles" else 1
+            if not isinstance(source, dict) or not minimum <= len(source) <= 25:
+                raise ValueError(f"{key} должен содержать от {minimum} до 25 ролей.")
             if any(not 1 <= len(name.strip()) <= 100 for name in source):
                 raise ValueError(f"Проверьте названия ролей в {key}.")
             if key == "departments":
@@ -123,7 +125,8 @@ class Config:
             raise ValueError("В dismissal_statuses нужны роли «Уволен» и «Чёрный список».")
         guild, panel, journal, senior = (snowflake(raw[k]) for k in (
             "guild_id", "panel_channel_id", "audit_channel_id", "senior_role_id"))
-        resignation_channel = snowflake(raw.get("resignation_channel_id", ""))
+        resignation_value = raw.get("resignation_channel_id")
+        resignation_channel = snowflake(resignation_value) if resignation_value else None
         chief = snowflake(raw["family_chief_role_id"])
         founder = snowflake(raw["founder_role_id"])
         if founder in (guild, senior):
@@ -139,15 +142,21 @@ class Config:
         ids.extend(department_roles)
         if len(ids) != len(set(ids)) or guild in ids or {senior, chief, founder} & set(ids) or len({guild, senior, chief}) != 3:
             raise ValueError("ID ролей званий, отделов, статусов, Начальника семьи и старшего состава должны различаться.")
-        if panel == journal or resignation_channel in (panel, journal):
+        if panel == journal or (resignation_channel is not None and resignation_channel in (panel, journal)):
             raise ValueError("Канал панели, кадрового журнала и рапортов на увольнение должны быть разными.")
         tags = raw.get("department_tags", {})
         if not isinstance(tags, dict) or any(not isinstance(tag, str) or not 1 <= len(tag.strip()) <= 10
                                              or not tag.replace(" ", "").isalnum() for tag in tags.values()):
             raise ValueError("В department_tags укажите короткие обозначения отделов без знаков.")
         protected = {guild, senior, chief, founder, groups[0][PROTECTED_RANK], *groups[2].values()}
+        position_selectors_raw = raw.get("position_selectors", {})
+        if not isinstance(position_selectors_raw, dict) or set(position_selectors_raw) != {"Начальник отдела", "Зам. начальника отдела"}:
+            raise ValueError("В position_selectors укажите селекторы для начальника и заместителя отдела.")
+        position_selectors = {name: snowflake(role) for name, role in position_selectors_raw.items()}
+        if len(set(position_selectors.values())) != len(position_selectors):
+            raise ValueError("В position_selectors должны быть разные ID ролей.")
         appointment_roles = load_appointment_roles(raw.get("appointment_roles", {}),
-                                                   groups[3], groups[1], protected)
+                                                   position_selectors, groups[1], protected)
         position_role_sets = load_position_role_sets(raw.get("position_role_sets", {}), groups[3], protected, senior)
         senior_prefixes = raw.get("senior_department_prefixes", {})
         revoke_rank_name = raw.get("revoke_rank")
@@ -170,7 +179,7 @@ class Config:
             for unit, prefix in senior_prefixes.items()
         ):
             raise ValueError("Проверьте названия отделов и приставки в senior_department_prefixes.")
-        return cls(guild, panel, journal, resignation_channel, senior, chief, founder, *groups, tags,
+        return cls(guild, panel, journal, resignation_channel, senior, chief, founder, *groups, position_selectors, tags,
                    os.getenv("KADRO_DB", "karateli_kadro.sqlite3"),
                    snowflake(raw["blacklist_channel_id"]) if raw.get("blacklist_channel_id") else None,
                    appointment_roles, position_role_sets,
@@ -336,16 +345,20 @@ def plan_roles(config, current, action, destination, department=None, *, managed
         if destination not in config.departments or destination == old_unit:
             raise ValueError("Выберите другой настроенный отдел.")
         updated = (current - unique_department_roles) | (set(config.departments[destination]) - shared)
-        leadership_position = leadership_position_name_for_roles(config, current)
-        if leadership_position is not None:
-            generic_role = config.extra_roles.get(leadership_position)
-            rule = config.appointment_roles.get((generic_role, destination)) if generic_role else None
-            if rule is not None:
-                _remove, add = rule
-                updated = (updated - leadership_role_ids(config)) | set(add)
+        # Keep the same leadership position, but replace its department-specific Discord role.
+        for position in config.position_selectors.values():
+            old_rule = config.appointment_roles.get((position, old_unit))
+            new_rule = config.appointment_roles.get((position, destination))
+            if old_rule and new_rule:
+                old_position_roles = set(old_rule[1])
+                new_position_roles = set(new_rule[1])
+                if current & old_position_roles:
+                    updated -= old_position_roles
+                    updated |= new_position_roles
         return updated
     if action == "revoke":
-        positions = leadership_role_ids(config)
+        positions = {config.position_selectors[key] for key in LEADERSHIP_PREFIXES if key in config.position_selectors}
+        positions |= {role for _, add in config.appointment_roles.values() for role in add}
         if not current & positions:
             raise ValueError("У участника нет должности начальника или заместителя начальника отдела.")
         if config.revoke_rank is None:
@@ -353,7 +366,7 @@ def plan_roles(config, current, action, destination, department=None, *, managed
         return (current - positions - {config.senior} - set(config.ranks.values())
                 - set(trainee_department_roles)) | {config.revoke_rank}
     if action == "grant":
-        if destination not in config.extra_roles.values():
+        if destination not in config.position_selectors.values() and destination not in config.extra_roles.values():
             raise ValueError("Эта дополнительная роль не настроена.")
         try:
             current_department = member_department(config, current)
@@ -362,14 +375,14 @@ def plan_roles(config, current, action, destination, department=None, *, managed
         if department is not None and department != current_department:
             raise ValueError("Назначение не меняет отдел. Сначала оформите перевод.")
         department = current_department
-        leadership = leadership_role_ids(config)
+        leadership = {config.position_selectors[key] for key in LEADERSHIP_PREFIXES if key in config.position_selectors}
         automatic = {config.senior} if destination in leadership else set()
         def finish(roles):
             roles |= automatic
             if destination not in leadership:
                 return roles
             roles -= set(trainee_department_roles)
-            if destination == config.extra_roles.get("Начальник отдела") and config.department_head_rank is not None:
+            if destination == config.position_selectors.get("Начальник отдела") and config.department_head_rank is not None:
                 if config.ranks[PROTECTED_RANK] in current:
                     raise ValueError("Сначала отдельно снимите защищённое звание «Заместитель основателя».")
                 return (roles - set(ranks)) | {config.department_head_rank}
@@ -390,7 +403,7 @@ def plan_roles(config, current, action, destination, department=None, *, managed
         if rule is not None:
             remove, add = rule
             return finish((current - (remove - departments)) | (add - unique_department_roles))
-        position_roles = {role for name, role in config.extra_roles.items() if name != "Сотрудник семьи"}
+        position_roles = {role for name, role in config.extra_roles.items() if name != "Сотрудник семьи"} | set(config.position_selectors.values())
         old_positions = position_roles if destination in position_roles else set()
         return finish((current - old_positions) | {destination})
     if action in STATUS_ACTIONS:
@@ -418,36 +431,12 @@ LEADERSHIP_PREFIXES = {
     "Зам. начальника отдела": "Зам.Нач",
     "Заместитель начальника отдела": "Зам.Нач",
 }
-
-
-def leadership_role_ids(config, position=None):
-    """Return generic and department-specific Discord roles for leadership positions."""
-    names = (position,) if position else tuple(LEADERSHIP_PREFIXES)
-    result = {config.extra_roles[name] for name in names if name in config.extra_roles}
-    for (destination, _unit), (_remove, add) in config.appointment_roles.items():
-        configured_position = next((name for name, role_id in config.extra_roles.items()
-                                    if name in LEADERSHIP_PREFIXES and role_id == destination), None)
-        if configured_position in names:
-            result.update(add)
-    return result
-
-
-def leadership_position_name_for_roles(config, roles):
-    for position in LEADERSHIP_PREFIXES:
-        if roles & leadership_role_ids(config, position):
-            return position
-    return None
-
-
-def leadership_position_for_roles(config, roles):
-    position = leadership_position_name_for_roles(config, roles)
-    return LEADERSHIP_PREFIXES[position] if position else None
 POSITION_TAGS = {"Начальник", "Зам", "Зам. начальника", "Зам. нач.", "Сотрудник",
                  "Стажёр", "Стажер", *LEADERSHIP_PREFIXES.values()}
 
 
 def appointment_nick(config, destination, department, name):
-    position = next((name for name, rid in config.extra_roles.items() if rid == destination), None)
+    position = next((name for name, rid in config.position_selectors.items() if rid == destination), None)
     unit = department if department in config.departments else None
     if not position or not unit:
         raise ValueError("Должность или отдел не настроены.")
@@ -462,7 +451,7 @@ def appointment_nick(config, destination, department, name):
 
 def suggested_name(config, label):
     prefix, separator, name = label.partition(" | ")
-    managed = POSITION_TAGS | set(config.extra_roles)
+    managed = POSITION_TAGS | set(config.extra_roles) | set(config.position_selectors)
     tags = {department_tag(config, unit) for unit in config.departments}
     return name if separator and prefix.casefold() in {f"{p} {t}".casefold() for p in managed for t in tags} else label
 
@@ -512,7 +501,7 @@ def revoke_department(config, roles, nick):
         return member_department(config, roles)
     except ValueError:
         head = nick.partition(" | ")[0] if " | " in nick else nick.partition("]")[0].lstrip("[")
-        positions = POSITION_TAGS | set(config.extra_roles)
+        positions = POSITION_TAGS | set(config.extra_roles) | set(config.position_selectors)
         matched = [unit for unit in config.departments if head.casefold() in {
             f"{position} {department_tag(config, unit)}".casefold() for position in positions
         }]
@@ -532,7 +521,7 @@ def transfer_nick(config, old_unit, new_unit, label, fallback, roles):
     head, separator, personal_name = label.partition(" | ")
     if separator and head.casefold() == senior_prefix(config, old_unit).casefold():
         return f"{senior_prefix(config, new_unit)} | {personal_name.strip() or fallback}"[:32].rstrip()
-    positions = POSITION_TAGS | set(config.extra_roles) | set(config.ranks)
+    positions = POSITION_TAGS | set(config.extra_roles) | set(config.position_selectors) | set(config.ranks)
     prefixes = "|".join(re.escape(p) for p in sorted(positions, key=len, reverse=True))
     for pattern, template in (
         (rf"^\[({prefixes})\s+{old_tag}\]\s*(.*)$", "[{position} {tag}] "),
@@ -542,7 +531,8 @@ def transfer_nick(config, old_unit, new_unit, label, fallback, roles):
         if match:
             prefix = template.format(position=match[1], tag=new_tag)
             return (prefix + (match[2].strip() or fallback))[:32].rstrip()
-    position = leadership_position_for_roles(config, roles)
+    position = next((short for key, short in LEADERSHIP_PREFIXES.items()
+                     if config.position_selectors.get(key) in roles), None)
     if position is None:
         trainee = config.ranks.get("Стажёр") or config.ranks.get("Стажер")
         position = "Стажёр" if trainee in roles else "Сотрудник"
@@ -745,11 +735,6 @@ class AuditClient(discord.Client):
                         role = guild.get_role(role_id)
                         if not role or not role.is_assignable():
                             raise ValueError(f"Роль «{name}» (ID {role_id}) не найдена или недоступна боту.")
-            for (position_id, unit), (_remove, add) in self.config.appointment_roles.items():
-                for role_id in add:
-                    role = guild.get_role(role_id)
-                    if not role or not role.is_assignable():
-                        raise ValueError(f"Роль должности для «{unit}» (ID {role_id}) не найдена или недоступна боту.")
             message = await panel.send(embed=embed(
                 f"{BRAND} | КАДРОВЫЙ АУДИТ",
                 "Нажмите **«Подать аудит»**, чтобы открыть личное меню кадровых действий.\n\n"
@@ -892,7 +877,7 @@ class AuditClient(discord.Client):
                        f"Исключён из чёрного списка. Роль <@&{conf.statuses['Уволен']}> остаётся." if action == "unblacklist" else
                        f"<@&{conf.statuses['Уволен']}>, <@&{conf.statuses['Чёрный список']}>" if action == "blacklist" else
                        f"<@&{conf.statuses[STATUS_ACTIONS[action]]}>" if action in STATUS_ACTIONS else
-                       guild.get_role(destination).mention if action in ("grant", "promote", "demote") else names(after))
+                       guild.get_role(destination).mention if action in ("promote", "demote") else names(after))
             card.add_field(name=updated, value=outcome, inline=False)
             if rank_change:
                 if any(r.id not in rank_ids for r in before):
@@ -905,7 +890,7 @@ class AuditClient(discord.Client):
             if action in ("grant", "hire"):
                 card.add_field(name="Отдел", value=HIRE_DEPARTMENT if action == "hire" else department, inline=False)
                 card.add_field(name="Выданные роли", value=names(after), inline=False)
-            if (action == "grant" and destination == conf.extra_roles.get("Начальник отдела")
+            if (action == "grant" and destination == conf.position_selectors.get("Начальник отдела")
                     and conf.department_head_rank is not None):
                 card.add_field(name="Итоговое звание", value=f"<@&{conf.department_head_rank}>", inline=False)
             if action == "revoke":
@@ -1024,6 +1009,8 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
         card.add_field(name="✍️ Подпись", value=f"<@{member.id}>", inline=True)
         card.add_field(name="👔 Адресат", value=f"<@{conf.chief}>", inline=False)
         card.set_footer(text=f"{BRAND} • Ожидает рассмотрения")
+        if conf.resignation_channel is None:
+            return await reply(interaction, "Канал рапортов на увольнение ещё не настроен. Укажите resignation_channel_id в config.json.")
         review = ResignationReviewView(self.bot, member.id)
         channel = self.bot.channel(interaction.guild, conf.resignation_channel)
         ping_ids = [conf.senior, rank_id] if rank_id else [conf.senior]
@@ -1219,7 +1206,7 @@ class RoleStep(StaffView):
         self.action = action
         conf = bot.config
         roles = {"transfer": conf.departments,
-                 "grant": conf.extra_roles}.get(action, conf.ranks)
+                 "grant": conf.position_selectors}.get(action, conf.ranks)
         menu = discord.ui.Select(placeholder="Выберите должность" if action == "grant" else
                                  "Выберите итоговую роль", options=[
             discord.SelectOption(label=name, value=name if action == "transfer" else str(role))

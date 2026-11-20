@@ -51,8 +51,6 @@
   "family_chief_role_id": "",
   "founder_role_id": "",
   "extra_roles": {
-    "Начальник отдела": "",
-    "Зам. начальника отдела": "",
     "Сотрудник семьи": ""
   },
   "department_tags": {
@@ -68,5 +66,9 @@
   "senior_department_prefixes": {},
   "revoke_rank": "",
   "department_head_rank": "",
-  "resignation_channel_id": "ВСТАВЬ_ID_КАНАЛА_РАПОРТОВ"
+  "resignation_channel_id": "",
+  "position_selectors": {
+    "Начальник отдела": "",
+    "Зам. начальника отдела": ""
+  }
 }
