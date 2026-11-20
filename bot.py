@@ -335,9 +335,17 @@ def plan_roles(config, current, action, destination, department=None, *, managed
         old_unit = member_department(config, current)
         if destination not in config.departments or destination == old_unit:
             raise ValueError("Выберите другой настроенный отдел.")
-        return (current - unique_department_roles) | (set(config.departments[destination]) - shared)
+        updated = (current - unique_department_roles) | (set(config.departments[destination]) - shared)
+        leadership_position = leadership_position_name_for_roles(config, current)
+        if leadership_position is not None:
+            generic_role = config.extra_roles.get(leadership_position)
+            rule = config.appointment_roles.get((generic_role, destination)) if generic_role else None
+            if rule is not None:
+                _remove, add = rule
+                updated = (updated - leadership_role_ids(config)) | set(add)
+        return updated
     if action == "revoke":
-        positions = {config.extra_roles[key] for key in LEADERSHIP_PREFIXES if key in config.extra_roles}
+        positions = leadership_role_ids(config)
         if not current & positions:
             raise ValueError("У участника нет должности начальника или заместителя начальника отдела.")
         if config.revoke_rank is None:
@@ -354,7 +362,7 @@ def plan_roles(config, current, action, destination, department=None, *, managed
         if department is not None and department != current_department:
             raise ValueError("Назначение не меняет отдел. Сначала оформите перевод.")
         department = current_department
-        leadership = {config.extra_roles[key] for key in LEADERSHIP_PREFIXES if key in config.extra_roles}
+        leadership = leadership_role_ids(config)
         automatic = {config.senior} if destination in leadership else set()
         def finish(roles):
             roles |= automatic
@@ -410,6 +418,30 @@ LEADERSHIP_PREFIXES = {
     "Зам. начальника отдела": "Зам.Нач",
     "Заместитель начальника отдела": "Зам.Нач",
 }
+
+
+def leadership_role_ids(config, position=None):
+    """Return generic and department-specific Discord roles for leadership positions."""
+    names = (position,) if position else tuple(LEADERSHIP_PREFIXES)
+    result = {config.extra_roles[name] for name in names if name in config.extra_roles}
+    for (destination, _unit), (_remove, add) in config.appointment_roles.items():
+        configured_position = next((name for name, role_id in config.extra_roles.items()
+                                    if name in LEADERSHIP_PREFIXES and role_id == destination), None)
+        if configured_position in names:
+            result.update(add)
+    return result
+
+
+def leadership_position_name_for_roles(config, roles):
+    for position in LEADERSHIP_PREFIXES:
+        if roles & leadership_role_ids(config, position):
+            return position
+    return None
+
+
+def leadership_position_for_roles(config, roles):
+    position = leadership_position_name_for_roles(config, roles)
+    return LEADERSHIP_PREFIXES[position] if position else None
 POSITION_TAGS = {"Начальник", "Зам", "Зам. начальника", "Зам. нач.", "Сотрудник",
                  "Стажёр", "Стажер", *LEADERSHIP_PREFIXES.values()}
 
@@ -510,8 +542,7 @@ def transfer_nick(config, old_unit, new_unit, label, fallback, roles):
         if match:
             prefix = template.format(position=match[1], tag=new_tag)
             return (prefix + (match[2].strip() or fallback))[:32].rstrip()
-    position = next((short for key, short in LEADERSHIP_PREFIXES.items()
-                     if config.extra_roles.get(key) in roles), None)
+    position = leadership_position_for_roles(config, roles)
     if position is None:
         trainee = config.ranks.get("Стажёр") or config.ranks.get("Стажер")
         position = "Стажёр" if trainee in roles else "Сотрудник"
@@ -714,6 +745,11 @@ class AuditClient(discord.Client):
                         role = guild.get_role(role_id)
                         if not role or not role.is_assignable():
                             raise ValueError(f"Роль «{name}» (ID {role_id}) не найдена или недоступна боту.")
+            for (position_id, unit), (_remove, add) in self.config.appointment_roles.items():
+                for role_id in add:
+                    role = guild.get_role(role_id)
+                    if not role or not role.is_assignable():
+                        raise ValueError(f"Роль должности для «{unit}» (ID {role_id}) не найдена или недоступна боту.")
             message = await panel.send(embed=embed(
                 f"{BRAND} | КАДРОВЫЙ АУДИТ",
                 "Нажмите **«Подать аудит»**, чтобы открыть личное меню кадровых действий.\n\n"
