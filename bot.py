@@ -1094,9 +1094,8 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
                 "прошу Вас освободить меня от занимаемой должности и уволить из состава семьи "
                 f"**ПГО «КАРАТЕЛИ»** по причине: **{discord.utils.escape_markdown(reason)}**."
             ), color=COLOR, timestamp=discord.utils.utcnow())
-        card.add_field(name="👤 Заявитель", value=f"{member_full_name}\n<@{member.id}>", inline=True)
+        card.add_field(name="👤 Заявитель", value=f"<@{member.id}>", inline=True)
         card.add_field(name="🎖️ Текущее звание", value=rank_text, inline=True)
-        card.add_field(name="📝 Причина увольнения", value=discord.utils.escape_markdown(reason), inline=False)
         card.add_field(
             name="📋 Обязательства",
             value="Обязуюсь передать все дела и имущество, находящиеся в моём распоряжении, "
