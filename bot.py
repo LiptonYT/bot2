@@ -1070,8 +1070,13 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
         if base_role is None or base_role not in {r.id for r in member.roles}:
             return await reply(interaction, "Подать рапорт могут только участники с ролью «Сотрудник семьи».")
         member_role_ids = {r.id for r in member.roles}
-        rank = next((name for name, rid in conf.ranks.items() if rid in member_role_ids), "Не определено")
-        rank_id = conf.ranks.get(rank)
+        # Роль «Основатель» хранится отдельно от обычных званий в founder_role_id.
+        if conf.founder in member_role_ids:
+            rank = "Основатель"
+            rank_id = conf.founder
+        else:
+            rank = next((name for name, rid in conf.ranks.items() if rid in member_role_ids), "Не определено")
+            rank_id = conf.ranks.get(rank)
         rank_text = f"<@&{rank_id}>" if rank_id else discord.utils.escape_markdown(rank)
         # Имя берём из серверного никнейма, убирая служебные приставки и статусы.
         member_full_name = clean_member_name(conf, member.display_name) or member.display_name or member.name
