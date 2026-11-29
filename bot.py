@@ -105,6 +105,7 @@ class Config:
     senior_department_prefixes: dict = field(default_factory=dict)
     revoke_rank: int | None = None
     department_head_rank: int | None = None
+    family_deputy_roles: frozenset = field(default_factory=frozenset)
 
     @classmethod
     def load(cls, path):
@@ -150,9 +151,11 @@ class Config:
             raise ValueError("В department_tags укажите короткие обозначения отделов без знаков.")
         protected = {guild, senior, chief, founder, groups[0][PROTECTED_RANK], *groups[2].values()}
         position_selectors_raw = raw.get("position_selectors", {})
-        if not isinstance(position_selectors_raw, dict) or set(position_selectors_raw) != {"Начальник отдела", "Зам. начальника отдела"}:
-            raise ValueError("В position_selectors укажите селекторы для начальника и заместителя отдела.")
-        position_selectors = {name: snowflake(role) for name, role in position_selectors_raw.items()}
+        if not isinstance(position_selectors_raw, dict) or not {"Начальник отдела", "Зам. начальника отдела"} <= set(position_selectors_raw) or set(position_selectors_raw) - {"Начальник отдела", "Зам. начальника отдела", "Заместитель начальника семьи"}:
+            raise ValueError("В position_selectors укажите селекторы начальника и заместителя отдела; роль заместителя семьи необязательна.")
+        position_selectors = {name: snowflake(role) for name, role in position_selectors_raw.items() if role}
+        if "Заместитель начальника семьи" in position_selectors_raw and not position_selectors_raw["Заместитель начальника семьи"]:
+            raise ValueError("Укажите ID роли «Заместитель начальника семьи» в position_selectors.")
         if len(set(position_selectors.values())) != len(position_selectors):
             raise ValueError("В position_selectors должны быть разные ID ролей.")
         appointment_roles = load_appointment_roles(raw.get("appointment_roles", {}),
@@ -179,12 +182,21 @@ class Config:
             for unit, prefix in senior_prefixes.items()
         ):
             raise ValueError("Проверьте названия отделов и приставки в senior_department_prefixes.")
+        family_deputy_raw = raw.get("family_deputy_role_ids", [])
+        if not isinstance(family_deputy_raw, list):
+            raise ValueError("family_deputy_role_ids должен быть списком ID ролей.")
+        family_deputy_roles = frozenset(snowflake(rid) for rid in family_deputy_raw)
+        # Старший состав и Заместитель основателя намеренно выдаются заместителю семьи.
+        allowed_family_roles = {senior, groups[0][PROTECTED_RANK]}
+        if (family_deputy_roles & (protected - allowed_family_roles)
+                or family_deputy_roles & set(position_selectors.values())):
+            raise ValueError("В family_deputy_role_ids нельзя указывать системные роли или селекторы должностей, кроме настроенных ролей Старшего состава и Заместителя основателя.")
         return cls(guild, panel, journal, resignation_channel, senior, chief, founder, *groups, position_selectors, tags,
                    os.getenv("KADRO_DB", "karateli_kadro.sqlite3"),
                    snowflake(raw["blacklist_channel_id"]) if raw.get("blacklist_channel_id") else None,
                    appointment_roles, position_role_sets,
                    {unit: prefix.strip() for unit, prefix in senior_prefixes.items()},
-                   revoke_rank, department_head_rank)
+                   revoke_rank, department_head_rank, family_deputy_roles)
 
 
 REVOKE_ROLE_SET = "Снять с должности"
@@ -233,13 +245,53 @@ def can_grant_extra(config, actor_roles):
     return bool({config.founder, config.ranks[PROTECTED_RANK]} & actor_roles)
 
 
+def department_head_unit(config, actor_roles):
+    """Return the department whose configured head role the actor has."""
+    head_position = config.position_selectors.get("Начальник отдела")
+    for (position, unit), (_remove, add) in config.appointment_roles.items():
+        if position == head_position and actor_roles.intersection(add):
+            return unit
+    # Backward compatibility for servers that use one shared head role.
+    if head_position in actor_roles:
+        try:
+            return member_department(config, actor_roles)
+        except ValueError:
+            return None
+    return None
+
+
 def require_authorization(config, actor_roles, current, action, destination):
-    if action in ("grant", "revoke"):
-        if not can_grant_extra(config, actor_roles):
-            raise ValueError("Назначать и снимать с должности могут только Основатель и Заместитель основателя.")
-        if action == "revoke" and config.ranks[PROTECTED_RANK] in current and config.chief not in actor_roles:
-            raise ValueError("Только Начальник семьи может снять роль «Заместитель основателя».")
-        return
+    if action == "grant":
+        if can_grant_extra(config, actor_roles):
+            return
+        family_deputy = config.position_selectors.get("Заместитель начальника семьи")
+        if config.chief in actor_roles and family_deputy == destination:
+            return
+        department_deputy = config.position_selectors.get("Зам. начальника отдела")
+        head_unit = department_head_unit(config, actor_roles)
+        if head_unit is not None and department_deputy == destination:
+            try:
+                if head_unit == member_department(config, current):
+                    return
+            except ValueError:
+                pass
+        raise ValueError("Назначать заместителя отдела может начальник своего отдела, заместителя семьи — Начальник семьи.")
+    if action == "revoke":
+        if can_grant_extra(config, actor_roles):
+            if config.ranks[PROTECTED_RANK] in current and config.chief not in actor_roles:
+                raise ValueError("Только Начальник семьи может снять роль «Заместитель основателя».")
+            return
+        # A department head may remove only the deputy of their own department.
+        head_unit = department_head_unit(config, actor_roles)
+        department_deputy = config.position_selectors.get("Зам. начальника отдела")
+        deputy_rule = config.appointment_roles.get((department_deputy, head_unit)) if head_unit else None
+        if deputy_rule is not None and current.intersection(deputy_rule[1]):
+            try:
+                if member_department(config, current) == head_unit:
+                    return
+            except ValueError:
+                pass
+        raise ValueError("Снимать заместителя отдела может только начальник своего отдела. Остальные должности снимают Основатель и Заместитель основателя.")
     if not {config.senior, config.chief} & actor_roles:
         raise ValueError("У вас нет роли старшего состава или Начальника семьи.")
     protected = config.ranks[PROTECTED_RANK]
@@ -368,10 +420,19 @@ def plan_roles(config, current, action, destination, department=None, *, managed
     if action == "grant":
         if destination not in config.position_selectors.values() and destination not in config.extra_roles.values():
             raise ValueError("Эта дополнительная роль не настроена.")
+        family_deputy = config.position_selectors.get("Заместитель начальника семьи")
+        if family_deputy is not None and destination == family_deputy:
+            base_role = config.extra_roles.get("Сотрудник семьи")
+            if base_role is None:
+                raise ValueError("Укажите ID роли «Сотрудник семьи» в extra_roles в config.json.")
+            # При назначении заместителем семьи очищаем обычные роли, оставляя базовую
+            # роль семьи, весь настроенный набор заместителя и технические managed-роли.
+            return ({base_role, family_deputy} | set(config.family_deputy_roles)
+                    | set(managed_roles))
         try:
             current_department = member_department(config, current)
         except ValueError:
-            raise ValueError("Для назначения у участника должна быть роль ровно одного отдела.") from None
+            raise ValueError("Для назначения на должность отдела у участника должна быть роль ровно одного отдела.") from None
         if department is not None and department != current_department:
             raise ValueError("Назначение не меняет отдел. Сначала оформите перевод.")
         department = current_department
@@ -382,10 +443,18 @@ def plan_roles(config, current, action, destination, department=None, *, managed
             if destination not in leadership:
                 return roles
             roles -= set(trainee_department_roles)
+            if destination in {
+                config.position_selectors.get("Начальник отдела"),
+                config.position_selectors.get("Зам. начальника отдела"),
+            } and config.ranks[PROTECTED_RANK] in current:
+                raise ValueError("Сначала отдельно снимите защищённое звание «Заместитель основателя».")
             if destination == config.position_selectors.get("Начальник отдела") and config.department_head_rank is not None:
-                if config.ranks[PROTECTED_RANK] in current:
-                    raise ValueError("Сначала отдельно снимите защищённое звание «Заместитель основателя».")
                 return (roles - set(ranks)) | {config.department_head_rank}
+            if destination == config.position_selectors.get("Зам. начальника отдела"):
+                advisor_rank = config.ranks.get("Советник")
+                if advisor_rank is None:
+                    raise ValueError("Для должности заместителя начальника отдела настройте звание «Советник» в ranks.")
+                return (roles - set(ranks)) | {advisor_rank}
             if not active_ranks:
                 return roles
             old_index = max(ranks.index(role) for role in active_ranks)
@@ -430,6 +499,7 @@ LEADERSHIP_PREFIXES = {
     "Начальник отдела": "Нач",
     "Зам. начальника отдела": "Зам.Нач",
     "Заместитель начальника отдела": "Зам.Нач",
+    "Заместитель начальника семьи": "Зам.Нач",
 }
 POSITION_TAGS = {"Начальник", "Зам", "Зам. начальника", "Зам. нач.", "Сотрудник",
                  "Стажёр", "Стажер", *LEADERSHIP_PREFIXES.values()}
@@ -437,6 +507,12 @@ POSITION_TAGS = {"Начальник", "Зам", "Зам. начальника",
 
 def appointment_nick(config, destination, department, name):
     position = next((name for name, rid in config.position_selectors.items() if rid == destination), None)
+    if position == "Заместитель начальника семьи":
+        base = clean_member_name(config, name)
+        nick = f"Зам.Нач семьи | {' '.join(base.split())}"
+        if not base or len(nick) > 32:
+            raise ValueError("Укажите имя короче: весь новый никнейм должен занимать не более 32 символов.")
+        return nick
     unit = department if department in config.departments else None
     if not position or not unit:
         raise ValueError("Должность или отдел не настроены.")
@@ -706,7 +782,12 @@ class AuditClient(discord.Client):
         actor_roles = {r.id for r in interaction.user.roles}
         standard = bool({self.config.senior, self.config.chief} & actor_roles)
         extra = can_grant_extra(self.config, actor_roles)
-        return extra if action in ("grant", "revoke") else (standard or extra if action is None else standard)
+        department_head = department_head_unit(self.config, actor_roles) is not None
+        if action == "grant":
+            return extra or self.config.chief in actor_roles or department_head
+        if action == "revoke":
+            return extra or department_head
+        return standard or extra or department_head
 
     def channel(self, guild, channel_id):
         channel = guild.get_channel(channel_id)
@@ -744,7 +825,8 @@ class AuditClient(discord.Client):
                 "🚪 **Уволить** снимает обычные роли и выдаёт «Уволен».\n"
                 "⛔ **Занести в чёрный список** выдаёт «Уволен» и «Чёрный список».\n"
                 "✅ **Вынести из чёрного списка** снимает ЧС и оставляет «Уволен».\n\n"
-                "🎖️ **Назначить на должность** и 📌 **Снять с должности** — только Основатель и Заместитель основателя.\n\n"
+                "🎖️ **Назначить на должность**: заместителя отдела назначает начальник своего отдела, заместителя семьи — Начальник семьи; остальные назначения — Основатель и Заместитель основателя.\n"
+                 "📌 **Снять с должности**: начальник отдела может снять заместителя своего отдела; остальные должности — Основатель и Заместитель основателя.\n\n"
                 "🔒 Остальные действия доступны старшему составу и Начальнику семьи. "
                 "Роль «Заместитель основателя» может выдать или снять только Начальник семьи."),
                 view=MainPanel(self))
@@ -785,7 +867,10 @@ class AuditClient(discord.Client):
                 new_nick = None
                 old_display_name = target.display_name
                 if action == "grant":
-                    department = member_department(conf, current)
+                    if destination != conf.position_selectors.get("Заместитель начальника семьи"):
+                        department = member_department(conf, current)
+                    else:
+                        department = "Семья"
                     if not guild.me.guild_permissions.manage_nicknames:
                         raise ValueError("Боту не хватает права «Управлять никнеймами».")
                     new_nick = appointment_nick(conf, destination, department, name or "")
@@ -996,7 +1081,7 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
             description=(
                 "**Начальнику семьи «Каратели»**\n"
                 "Прошу Вас освободить меня от занимаемой должности и исключить из состава семьи "
-                "«Каратели» по собственному желанию."
+                f"«Каратели» по причине: **{discord.utils.escape_markdown(reason)}**."
             ), color=COLOR, timestamp=discord.utils.utcnow())
         card.add_field(name="👤 Заявитель", value=f"<@{member.id}>", inline=True)
         card.add_field(name="🎖️ Текущее звание", value=rank_text, inline=True)
@@ -1007,20 +1092,18 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
                   "а также выполнить необходимые процедуры при увольнении.", inline=False)
         card.add_field(name="📅 Дата", value=date_text, inline=True)
         card.add_field(name="✍️ Подпись", value=f"<@{member.id}>", inline=True)
-        card.add_field(name="👔 Адресат", value=f"<@{conf.chief}>", inline=False)
+        card.add_field(name="👔 Адресат", value=f"<@&{conf.chief}>", inline=False)
         card.set_footer(text=f"{BRAND} • Ожидает рассмотрения")
         if conf.resignation_channel is None:
             return await reply(interaction, "Канал рапортов на увольнение ещё не настроен. Укажите resignation_channel_id в config.json.")
         review = ResignationReviewView(self.bot, member.id)
         channel = self.bot.channel(interaction.guild, conf.resignation_channel)
-        ping_ids = [conf.senior, rank_id] if rank_id else [conf.senior]
         await channel.send(
-            content=f"<@&{conf.senior}> • <@{conf.chief}> • <@{member.id}>" + (f" • <@&{rank_id}>" if rank_id else ""),
+            content=f"<@&{conf.senior}>",
             embed=card, view=review,
             allowed_mentions=discord.AllowedMentions(
-                roles=[discord.Object(id=rid) for rid in ping_ids],
-                users=[discord.Object(id=conf.chief), discord.Object(id=member.id)],
-                everyone=False))
+                roles=[discord.Object(id=conf.senior), discord.Object(id=conf.chief)],
+                users=[], everyone=False))
         await reply(interaction, "✅ Рапорт отправлен на рассмотрение старшему составу.")
 
 
@@ -1042,6 +1125,25 @@ class ResignationReviewView(discord.ui.View):
     async def approve(self, interaction: discord.Interaction):
         if not await self._authorized(interaction):
             return await reply(interaction, "Одобрять рапорты может только старший состав или Начальник семьи.")
+        await interaction.response.send_modal(ResignationApproveForm(self.bot, self.member_id, interaction.message.id))
+
+    async def reject(self, interaction: discord.Interaction):
+        if not await self._authorized(interaction):
+            return await reply(interaction, "Отклонять рапорты может только старший состав или Начальник семьи.")
+        await interaction.response.send_modal(ResignationRejectForm(self.bot, self.member_id, interaction.message.id))
+
+
+class ResignationApproveForm(discord.ui.Modal, title="Одобрение рапорта"):
+    reason = discord.ui.TextInput(label="Причина одобрения", style=discord.TextStyle.paragraph,
+                                  min_length=2, max_length=500, required=True)
+
+    def __init__(self, bot, member_id, message_id):
+        super().__init__(timeout=300)
+        self.bot, self.member_id, self.message_id = bot, member_id, message_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not self.bot.can_review(interaction):
+            return await reply(interaction, "У вас нет доступа к рассмотрению рапортов.")
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild, conf = interaction.guild, self.bot.config
         try:
@@ -1055,10 +1157,11 @@ class ResignationReviewView(discord.ui.View):
             base = clean_member_name(conf, member.display_name) or member.name
             new_nick = f"[УВОЛЕН] {base}"[:32]
             await member.edit(nick=new_nick, reason="Рапорт на увольнение одобрен")
-            msg = interaction.message
+            msg = await interaction.channel.fetch_message(self.message_id)
             card = discord.Embed.from_dict(msg.embeds[0].to_dict())
             card.title = "✅ РАПОРТ НА УВОЛЬНЕНИЕ — ОДОБРЕНО"
             card.color = 0x27864A
+            card.add_field(name="Причина одобрения", value=discord.utils.escape_markdown(self.reason.value.strip()), inline=False)
             card.add_field(name="Рассмотрел", value=f"<@{interaction.user.id}>", inline=False)
             card.set_footer(text=f"{BRAND} • Одобрено")
             await msg.edit(embed=card, view=None)
@@ -1066,16 +1169,11 @@ class ResignationReviewView(discord.ui.View):
                 db.execute("DELETE FROM pending_resignations WHERE message_id=?", (msg.id,))
             await reply(interaction, "✅ Рапорт одобрен, роли и ник участника обновлены.")
             try:
-                await member.send(f"Ваш рапорт на увольнение из семьи «Каратели» одобрен. Вам выдан статус «Уволен».")
+                await member.send(f"Ваш рапорт на увольнение из семьи «Каратели» одобрен. Причина одобрения: {self.reason.value.strip()}. Вам выдан статус «Уволен».")
             except discord.HTTPException:
                 pass
         except (discord.NotFound, discord.HTTPException, ValueError) as exc:
             await reply(interaction, f"Не удалось завершить увольнение: {exc}")
-
-    async def reject(self, interaction: discord.Interaction):
-        if not await self._authorized(interaction):
-            return await reply(interaction, "Отклонять рапорты может только старший состав или Начальник семьи.")
-        await interaction.response.send_modal(ResignationRejectForm(self.bot, self.member_id, interaction.message.id))
 
 
 class ResignationRejectForm(discord.ui.Modal, title="Отклонение рапорта"):
@@ -1207,6 +1305,10 @@ class RoleStep(StaffView):
         conf = bot.config
         roles = {"transfer": conf.departments,
                  "grant": conf.position_selectors}.get(action, conf.ranks)
+        if action == "grant" and not can_grant_extra(conf, actor_roles) and conf.chief not in actor_roles:
+            # Department heads may appoint only the deputy position, never family leadership.
+            roles = {name: role for name, role in conf.position_selectors.items()
+                     if name == "Зам. начальника отдела"}
         menu = discord.ui.Select(placeholder="Выберите должность" if action == "grant" else
                                  "Выберите итоговую роль", options=[
             discord.SelectOption(label=name, value=name if action == "transfer" else str(role))
