@@ -780,7 +780,8 @@ class AuditClient(discord.Client):
         if interaction.guild_id != self.config.guild or not isinstance(interaction.user, discord.Member):
             return False
         actor_roles = {r.id for r in interaction.user.roles}
-        standard = bool({self.config.senior, self.config.chief} & actor_roles)
+        # Основатель, Начальник семьи и Старший состав имеют доступ к рассмотрению рапортов.
+        standard = bool({self.config.senior, self.config.chief, self.config.founder} & actor_roles)
         extra = can_grant_extra(self.config, actor_roles)
         department_head = department_head_unit(self.config, actor_roles) is not None
         if action == "grant":
@@ -1068,9 +1069,13 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
         base_role = conf.extra_roles.get("Сотрудник семьи")
         if base_role is None or base_role not in {r.id for r in member.roles}:
             return await reply(interaction, "Подать рапорт могут только участники с ролью «Сотрудник семьи».")
-        rank = next((name for name, rid in conf.ranks.items() if rid in {r.id for r in member.roles}), "Не определено")
+        member_role_ids = {r.id for r in member.roles}
+        rank = next((name for name, rid in conf.ranks.items() if rid in member_role_ids), "Не определено")
         rank_id = conf.ranks.get(rank)
         rank_text = f"<@&{rank_id}>" if rank_id else discord.utils.escape_markdown(rank)
+        # Имя берём из серверного никнейма, убирая служебные приставки и статусы.
+        member_full_name = clean_member_name(conf, member.display_name) or member.display_name or member.name
+        member_full_name = discord.utils.escape_markdown(member_full_name)
         now = discord.utils.utcnow().astimezone(timezone(timedelta(hours=3)))
         date_text = now.strftime("%d.%m.%Y")
         reason = self.reason.value.strip()
@@ -1080,10 +1085,11 @@ class ResignationReasonForm(discord.ui.Modal, title="Рапорт на увол�
             title="📄 РАПОРТ НА УВОЛЬНЕНИЕ",
             description=(
                 "**Начальнику семьи «Каратели»**\n"
-                "Прошу Вас освободить меня от занимаемой должности и исключить из состава семьи "
-                f"«Каратели» по причине: **{discord.utils.escape_markdown(reason)}**."
+                f"Я, **{member_full_name}**, находящийся в специальном звании **«{discord.utils.escape_markdown(rank)}»**, "
+                "прошу Вас освободить меня от занимаемой должности и уволить из состава семьи "
+                f"**ПГО «КАРАТЕЛИ»** по причине: **{discord.utils.escape_markdown(reason)}**."
             ), color=COLOR, timestamp=discord.utils.utcnow())
-        card.add_field(name="👤 Заявитель", value=f"<@{member.id}>", inline=True)
+        card.add_field(name="👤 Заявитель", value=f"{member_full_name}\n<@{member.id}>", inline=True)
         card.add_field(name="🎖️ Текущее звание", value=rank_text, inline=True)
         card.add_field(name="📝 Причина увольнения", value=discord.utils.escape_markdown(reason), inline=False)
         card.add_field(
@@ -1152,6 +1158,7 @@ class ResignationApproveForm(discord.ui.Modal, title="Одобрение рап�
             if dismissed is None or not dismissed.is_assignable():
                 raise ValueError("Роль «Уволен» не найдена или недоступна боту.")
             removable = [r for r in member.roles if not r.is_default() and not r.managed and r != dismissed]
+            removed_role_names = [r.name for r in removable]
             await member.remove_roles(*removable, reason=f"Увольнение одобрено: {interaction.user}")
             await member.add_roles(dismissed, reason=f"Увольнение одобрено: {interaction.user}")
             base = clean_member_name(conf, member.display_name) or member.name
@@ -1169,7 +1176,23 @@ class ResignationApproveForm(discord.ui.Modal, title="Одобрение рап�
                 db.execute("DELETE FROM pending_resignations WHERE message_id=?", (msg.id,))
             await reply(interaction, "✅ Рапорт одобрен, роли и ник участника обновлены.")
             try:
-                await member.send(f"Ваш рапорт на увольнение из семьи «Каратели» одобрен. Причина одобрения: {self.reason.value.strip()}. Вам выдан статус «Уволен».")
+                actor_name = clean_member_name(conf, interaction.user.display_name) or interaction.user.display_name
+                actor_name = discord.utils.escape_markdown(actor_name)
+                removed_list = "\n".join(f"• {discord.utils.escape_markdown(name)}" for name in removed_role_names)
+                if not removed_list:
+                    removed_list = "• Снимаемых ролей не было"
+                notice = discord.Embed(
+                    title="🚪 Вы уволены из ПГО «КАРАТЕЛИ»",
+                    description=(
+                        f"Вас уволил: **{actor_name}**.\n\n"
+                        "**Снятые роли:**\n" + removed_list +
+                        "\n\nВам присвоен статус **«Уволен»**."
+                    ),
+                    color=0xB83232,
+                    timestamp=discord.utils.utcnow(),
+                )
+                notice.set_footer(text=BRAND)
+                await member.send(embed=notice)
             except discord.HTTPException:
                 pass
         except (discord.NotFound, discord.HTTPException, ValueError) as exc:
